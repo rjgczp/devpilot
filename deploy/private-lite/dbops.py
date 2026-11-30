@@ -6,6 +6,8 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import shutil
+import stat
 
 HERE = Path(__file__).resolve().parent
 DB = 'devpilot_private'
@@ -49,7 +51,7 @@ def source(config):
     require(c['Id'] == config['pg_container'] and c['Image'] == config['pg_image'], 'PG identity changed')
     require(c['State']['Running'], 'PG unavailable')
     mounts = [m for m in c['Mounts'] if m['Destination'] == '/var/lib/postgresql']
-    require(len(mounts) == 1 and mounts[0]['Name'] == config['data_volume'], 'PG volume changed')
+    require(len(mounts) == 1 and mounts[0].get('Type') == 'volume' and mounts[0]['Name'] == config['data_volume'] and mounts[0]['Source'] == config['data_source'], 'PG volume changed')
     return c
 
 
@@ -79,6 +81,14 @@ def private_file(path, raw):
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, 'wb') as f:
         f.write(raw)
+        f.flush(); os.fsync(f.fileno())
+    sync_directory(Path(path).parent)
+
+
+def sync_directory(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try: os.fsync(fd)
+    finally: os.close(fd)
 
 
 def file_digest(path):
@@ -88,12 +98,53 @@ def file_digest(path):
     return digest.hexdigest()
 
 
+MAX_BACKUP_FILE = 256 * 1024 * 1024
+MIN_BACKUP_FREE = 1024 * 1024 * 1024
+
+
+def backup_destination(directory):
+    require(directory is not None, 'absolute backup directory required')
+    directory = Path(directory)
+    require(directory.is_absolute() and not directory.exists() and not directory.is_symlink(), 'new absolute backup directory required')
+    parent = directory.parent
+    info = parent.lstat()
+    require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid() and info.st_mode & 0o077 == 0,
+            'existing private operator-owned backup parent required')
+    require(not any(p.is_symlink() for p in directory.parents), 'symlink backup path forbidden')
+    return directory
+
+
+def dump_command(container, args):
+    # Limits apply INSIDE the container as well as to the waiting Docker client.
+    # pg_dump resets statement_timeout: use its explicit lock-wait option.
+    # Detect disconnected clients in PG; do not claim a shared-server CPU/RAM cap.
+    return ['docker', 'exec', '-e', 'PGOPTIONS=-c client_connection_check_interval=1000 -c work_mem=2048',
+            container, 'prlimit', '--as=268435456', '--cpu=60',
+            'nice', '-n', '10', 'timeout', '--signal=TERM', '--kill-after=2s', '90s', *args, '--lock-wait-timeout=250ms']
+
+
+def backup_file_limit():
+    import resource
+    resource.setrlimit(resource.RLIMIT_FSIZE, (MAX_BACKUP_FILE, MAX_BACKUP_FILE))
+
+
 def stream_to(args, path):
-    fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
-    with os.fdopen(fd,'wb') as f:
-        p=subprocess.run(args,stdout=f,stderr=subprocess.PIPE,timeout=120)
-    require(p.returncode==0,'streaming backup failed; retain partial evidence; no retry')
-    require(Path(path).stat().st_size>0,'empty backup')
+    path = Path(path)
+    require(not path.exists() and not path.is_symlink(), 'backup output already exists')
+    partial = path.with_name(path.name + '.partial')
+    fd = os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(fd, 'wb') as f:
+            p = subprocess.run(args, stdout=f, stderr=subprocess.PIPE, timeout=120,
+                               preexec_fn=backup_file_limit)
+            require(p.returncode == 0, 'streaming backup failed; stop without retry')
+            require(0 < f.tell() < MAX_BACKUP_FILE, 'empty or size-limited backup')
+            f.flush(); os.fsync(f.fileno())
+        # No overwrite even if another file appears after the initial check.
+        os.link(partial, path)
+    finally:
+        partial.unlink()
+        sync_directory(path.parent)
 
 
 def stream_from(args, path, timeout=120):
@@ -121,15 +172,18 @@ def verify_backup(directory, config):
 
 def backup(config, directory, approved):
     approval(approved, 'production-backup-only')
+    directory = backup_destination(directory)
     precheck(config)
-    directory = Path(directory)
+    size = int(sql(config['pg_container'], "BEGIN READ ONLY; SELECT pg_database_size(current_database()); COMMIT;").decode().splitlines()[-2])
+    require(size <= MAX_BACKUP_FILE, 'database exceeds reviewed small-backup envelope')
+    require(shutil.disk_usage(directory.parent).free >= max(MIN_BACKUP_FREE, 3 * size), 'insufficient conservative backup space')
     directory.mkdir(mode=0o700, parents=False, exist_ok=False)
     files = {}
     # pg_dump takes its own consistent snapshot. Owners and ACLs are retained.
     for name, args in (
         ('database.dump', ['pg_dump', '-U', USER, '-d', DB, '-Fc', '--create']),
         ('roles-no-passwords.sql', ['pg_dumpall', '-U', USER, '--roles-only', '--no-role-passwords'])):
-        stream_to(['docker', 'exec', config['pg_container'], *args],directory/name)
+        stream_to(dump_command(config['pg_container'], args),directory/name)
         files[name] = file_digest(directory/name)
     listing = stream_from(['docker', 'exec', '-i', config['pg_container'], 'pg_restore', '--list'], directory/'database.dump', timeout=30)
     require(b'TABLE public users' in listing and b'TABLE public scheduler_control' in listing, 'archive inventory incomplete')
@@ -241,7 +295,12 @@ def main():
     p.add_argument('--backup-directory', type=Path)
     p.add_argument('--restore-container')
     p.add_argument('--approved', default='')
-    a = p.parse_args(); c = json.loads(a.config.read_text())
+    a = p.parse_args()
+    if a.action in ('backup', 'restore', 'apply') and a.backup_directory is None:
+        p.error('--backup-directory is required for this action')
+    if a.action == 'restore' and not a.restore_container:
+        p.error('--restore-container is required for restore')
+    c = json.loads(a.config.read_text())
     if a.action == 'precheck': result = precheck(c)
     elif a.action == 'backup': result = backup(c, a.backup_directory, a.approved)
     elif a.action == 'restore': result = restore(c, a.backup_directory, a.restore_container, a.approved)
