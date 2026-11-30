@@ -13,6 +13,7 @@ import launcher as legacy
 from kernel import Kernel, require, utc
 from egress import HostFilter, public4
 from namespace import NamespaceExecutor
+import bootstrap
 
 
 def load(path):
@@ -23,7 +24,13 @@ def load(path):
     c = json.loads(p.read_text())
     require(c['mode'] == 'private-lite' and c['enabled'] is True and 'routed_uplink' not in c)
     lite = c['lite']
-    require(set(lite) == {'resolver', 'host_container', 'host_interface', 'source', 'uplink_interface'})
+    fields = {'resolver', 'host_container', 'host_interface', 'source', 'uplink_interface'}
+    require(set(lite) in (fields, fields | {'bootstrap_table'}))
+    if 'bootstrap_table' in lite:
+        require(lite['bootstrap_table'] == bootstrap.table_name(c['runtime_id']))
+    require(c.get('login_profile', 'isolated') in ('isolated', 'production'))
+    if c.get('login_profile') == 'production':
+        require('bootstrap_table' in lite, 'production wiring requires the deny installation fence')
     lite['resolver'] = public4(lite['resolver'])
     target = public4(c['target_ip'])
     # Full existing config, approval, five identities and file checks. The SQL
@@ -82,6 +89,9 @@ class LiteKernel(Kernel):
         # Capture Docker-bound identity only at startup; the native helper then
         # holds the namespace itself and needs no daemon/API for host revocation.
         pending = HostFilter(None, self.prefix, lite['host_interface'], lite['source'], lite['resolver'], self.cfg['target_ip'], lite['uplink_interface'])
+        fence = lite.get('bootstrap_table')
+        if fence:
+            bootstrap.verify(self.exec(host, 'nft', '-j', 'list', 'table', 'inet', fence), fence)
         namespace = self.exec(host, 'readlink', '/proc/self/ns/net').decode().strip()
         self.host_executor = NamespaceExecutor(self.inspect(host)['State']['Pid'], namespace,
                                                [lite['host_interface'], lite['uplink_interface']], pending.tables)
@@ -95,6 +105,14 @@ class LiteKernel(Kernel):
                           routed_uplink=dict(pci_slot='0000:00:00.0', mac='00:00:00:00:00:00'))
             rules = uplink.rules(config).replace('192.0.2.53', lite['resolver'])
             self.exec(self.target, 'nft', '-f', '-', data=rules.encode())
+            if fence:
+                # The allocator installed DROP before bringing up the new wire.
+                # Retire it only after both original enforcement layers exist,
+                # before Runtime starts any Worker/Probe. Missing/drifted DROP
+                # fails startup rather than silently exposing an unguarded wire.
+                bootstrap.verify(self.exec(host, 'nft', '-j', 'list', 'table', 'inet', fence), fence)
+                self.host_filter.check()
+                self.exec(host, 'nft', 'delete', 'table', 'inet', fence)
         except BaseException:
             self.host_executor.close()
             raise
@@ -129,6 +147,11 @@ class LiteKernel(Kernel):
 
 class LiteRuntime(legacy.Runtime):
     kernel_type = LiteKernel
+
+    def bound_login(self):
+        # Production Lite has no PCI routed_uplink field. Do not accidentally
+        # omit the existing per-UID five LOGIN/PG-host/database binding checks.
+        return self.c.get('login_profile', 'isolated') == 'production'
 
     def worker_mode(self):
         return 'private-approved'

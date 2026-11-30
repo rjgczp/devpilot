@@ -221,7 +221,7 @@ class ReleasePreflight(unittest.TestCase):
             d.mkdir(parents=True)
         logs = self.base / 'docker-logs'
         self.runtime['metadata_mounts'] = [['pg-volume', '/storage'], [str(logs), '/logs-metadata']]
-        pg = dict(Config=dict(Image=p.PG18), State=dict(Running=True),
+        pg = dict(Image=p.PG18.split('@')[1], Config=dict(Image=p.PG18), State=dict(Running=True),
                   NetworkSettings=dict(Networks={'devpilot-private-control': {}}),
                   HostConfig=dict(PortBindings={}, LogConfig=dict(Type='json-file')),
                   Mounts=[dict(Destination='/var/lib/postgresql', Type='volume', Name='pg-volume', Source=str(volume))], LogPath=str(logs / 'log.json'))
@@ -240,6 +240,17 @@ class ReleasePreflight(unittest.TestCase):
             value = p.host(self.runtime, self.state, '10.44.0.1', 'wg0', runner)
             self.assertFalse(value['firewall_verified'])
             self.assertFalse(value['sql_topology_verified'])
+            # The real Lighthouse alias has this exact official amd64 config
+            # digest. Neither a different binary image nor a claimed tag passes.
+            with mock.patch.dict(pg, Image='sha256:29754c7520f4b9654cf8ff98e19ac73b88e255c3a53f6236ebe9d52249bb6df3'):
+                with mock.patch.dict(pg['Config'], Image='devpilot-management-postgres:18-289ea17'):
+                    p.host(self.runtime, self.state, '10.44.0.1', 'wg0', runner)
+            with mock.patch.dict(pg, Image='sha256:'+'f'*64):
+                with self.assertRaises(p.HostCheckError):
+                    p.host(self.runtime, self.state, '10.44.0.1', 'wg0', runner)
+            with mock.patch.dict(pg, Image=None):
+                with self.assertRaises(p.HostCheckError):
+                    p.host(self.runtime, self.state, '10.44.0.1', 'wg0', runner)
             with mock.patch.dict(os.environ, {'DOCKER_HOST': 'tcp://unapproved.example:2375'}):
                 with self.assertRaises(ValueError): p.host(self.runtime, self.state, '10.44.0.1', 'wg0', runner)
         with mock.patch.object(p.platform, 'system', return_value='Darwin'):

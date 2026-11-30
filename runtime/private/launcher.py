@@ -46,6 +46,7 @@ def validate_config(c):
 class Runtime:
  kernel_type=Kernel
  def worker_mode(self):return self.c['mode']
+ def bound_login(self):return 'routed_uplink' in self.c
  def __init__(self,c,state):
   self.c=c;self.state=state;self.kernel=self.kernel_type(c,state);self.children={};self.pending={};self.lock=threading.RLock();self.closing=False;self.failed=False
   self.guard_counts=[0,0];self.latest={};self.hellos={};self.hello_replies={};self.ready=set();self.done=[];self.closed_channels=set();self.recoveries=[];self.pool=concurrent.futures.ThreadPoolExecutor(max_workers=2)
@@ -65,7 +66,7 @@ class Runtime:
   args+=['--entrypoint','python3',self.c['image'],'-S','-u','/runtime/control_child.py',role,profile['incarnation']]
   if role=='supervisor':args.append(self.c['workers'][index]['incarnation'])
   if role=='worker':args.append(self.worker_mode())
-  if 'routed_uplink' in self.c:args.append('--bound-login')
+  if self.bound_login():args.append('--bound-login')
   err=open(self.state/(name+'.stderr'),'ab',buffering=0);os.chmod(err.name,0o600)
   p=subprocess.Popen(args,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=err,bufsize=0);err.close()
   self.children[name]=p;self.pending[name]=bytearray()
