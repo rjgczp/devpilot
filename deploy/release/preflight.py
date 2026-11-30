@@ -19,6 +19,16 @@ sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[2]
 VERSIONS = list(range(1, 11)) + [12, 13]
 PG18 = 'postgres:18@sha256:74935e72241653ca55e0414067e6d8763aceb8a810eb51b452253ec3dcfc4336'
+# Docker classic reports the platform config digest; the containerd store may
+# report its OCI manifest/index digest. All are immutable members of PG18 above.
+# A tag alias or imported image is accepted only by this exact content identity.
+PG18_CONTENT_IDS = frozenset({
+    PG18.split('@')[1],
+    'sha256:885953109528ad3dfc90362b1a6f50a78620b5315be19f187753d267e484dc5b',
+    'sha256:29754c7520f4b9654cf8ff98e19ac73b88e255c3a53f6236ebe9d52249bb6df3',
+    'sha256:a63b24165ea0eacced7585766d790ac08bbaefe10a1841f87783a4505d29a69c',
+    'sha256:0336095afa072c685c93021dcfa4a5fee9cbce25ecd65121b58226c787afc0d0',
+})
 BLOCKERS = [
     {'id': 'P0-1', 'kind': 'network_acceptance', 'code': 'dedicated_nic_trusted_resolver_and_upstream_acceptance_pending'},
     {'id': 'P0-2', 'kind': 'authorization', 'code': 'production_schema_logins_registration_and_gate_not_approved'},
@@ -149,9 +159,9 @@ def host(config, state, bind_ip, vpn, runner):
     if not network['Internal'] or not network['EnableIPv6'] or network['Ingress']:
         raise HostCheckError('internal_dualstack_control_network_required')
     # Select metadata only: never request Env or command/credential fields.
-    template = '{"Config":{"Image":{{json .Config.Image}}},"State":{"Running":{{json .State.Running}}},"NetworkSettings":{"Networks":{{json .NetworkSettings.Networks}}},"HostConfig":{"PortBindings":{{json .HostConfig.PortBindings}},"LogConfig":{"Type":{{json .HostConfig.LogConfig.Type}}}},"Mounts":{{json .Mounts}},"LogPath":{{json .LogPath}}}'
+    template = '{"Image":{{json .Image}},"Config":{"Image":{{json .Config.Image}}},"State":{"Running":{{json .State.Running}}},"NetworkSettings":{"Networks":{{json .NetworkSettings.Networks}}},"HostConfig":{"PortBindings":{{json .HostConfig.PortBindings}},"LogConfig":{"Type":{{json .LogConfig.Type}}}},"Mounts":{{json .Mounts}},"LogPath":{{json .LogPath}}}'
     pg = json.loads(runner(['docker', 'inspect', '--format', template, config['pg_container']]))
-    if pg['Config']['Image'] != PG18 or not pg['State']['Running'] or set(pg['NetworkSettings']['Networks']) != {config['control_network']} or pg['HostConfig']['PortBindings']:
+    if pg.get('Image') not in PG18_CONTENT_IDS or not pg['State']['Running'] or set(pg['NetworkSettings']['Networks']) != {config['control_network']} or pg['HostConfig']['PortBindings']:
         raise HostCheckError('pg18_control_only_container_required')
     volumes = [m for m in pg['Mounts'] if m['Destination'] == '/var/lib/postgresql']
     if len(volumes) != 1 or volumes[0]['Type'] != 'volume' or pg['HostConfig']['LogConfig']['Type'] not in ('json-file', 'local') or not pg['LogPath']:
