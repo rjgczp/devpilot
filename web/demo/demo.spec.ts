@@ -8,9 +8,16 @@ test("real isolated Web Owner -> three60s Run/GET/Result/physical release cycles
   const privateLoop = process.env.DEVPILOT_PRIVATE_LOOP === "1";
   const origin = `http://127.0.0.1:${process.env.DEVPILOT_DEMO_PORT || 5174}`;
   const state = resolve(process.cwd(), "..", privateLoop ? ".devpilot-private-loop" : ".devpilot-isolated-demo");
-  const credentialName = readdirSync(state).find((n) =>
-    /^credentials-[0-9]+\.json$/.test(n),
+  const demoPid = process.env.DEVPILOT_DEMO_PID;
+  if (demoPid && !/^[1-9][0-9]*$/.test(demoPid))
+    throw new Error("Invalid isolated demo PID");
+  const candidates = readdirSync(state).filter((n) =>
+    /^credentials-[0-9]+\.json$/.test(n) &&
+      (!demoPid || n === `credentials-${demoPid}.json`),
   );
+  if (candidates.length > 1)
+    throw new Error("Multiple credential files exist; identify the isolated demo run first");
+  const credentialName = candidates[0];
   if (!credentialName)
     throw new Error(
       "Start scripts/dev-isolated-demo.sh and wait for ready first",

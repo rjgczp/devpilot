@@ -1,7 +1,8 @@
 name: Isolated Web demo
 on:
+  workflow_dispatch:
   push:
-    branches: [codex/mvp-isolated-web-demo, codex/mvp-delivery]
+    branches: [codex/mvp-isolated-web-demo, codex/mvp-delivery, codex/devpilot-harness]
   pull_request:
     branches: [codex/mvp-monitor-history, codex/mvp-isolated-web-demo]
 permissions:
@@ -30,31 +31,11 @@ jobs:
           npm run --prefix web build
           npm run --prefix web test
           cd web && npx playwright install --with-deps chromium
-      - name: Start real isolated demo (no published control ports)
-        run: |
-          DEVPILOT_DEMO_EVIDENCE="$RUNNER_TEMP/demo-evidence" ./scripts/mvp.sh demo > "$RUNNER_TEMP/demo.log" 2>&1 &
-          echo $! > "$RUNNER_TEMP/demo.pid"
-          python3 - <<'PY'
-          import os,pathlib,time
-          for _ in range(360):
-            if list(pathlib.Path('.devpilot-isolated-demo').glob('credentials-*.json')):break
-            pid=int((pathlib.Path(os.environ['RUNNER_TEMP'])/'demo.pid').read_text())
-            try:os.kill(pid,0)
-            except ProcessLookupError:raise SystemExit('demo process exited before ready; inspect original log')
-            time.sleep(1)
-          else:raise SystemExit('demo setup exceeded360s; inspect original log')
-          PY
-      - name: Owner browser authorization and three real60s cycles
-        run: npm run --prefix web test:demo
-      - name: Stop owned demo
-        if: always()
-        run: |
-          if test -f "$RUNNER_TEMP/demo.pid"; then
-            pid=$(cat "$RUNNER_TEMP/demo.pid")
-            for i in $(seq 1 30); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
-            kill -TERM "$pid" 2>/dev/null || true
-            for i in $(seq 1 20); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
-          fi
+      - name: Run the shared isolated MVP acceptance check
+        env:
+          DEVPILOT_DEMO_EVIDENCE: ${{ runner.temp }}/demo-evidence
+          DEVPILOT_DEMO_LOG: ${{ runner.temp }}/demo.log
+        run: make verify
       - uses: actions/upload-artifact@v4
         if: always()
         with:
